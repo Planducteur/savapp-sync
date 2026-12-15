@@ -1,0 +1,6 @@
+{
+  "name": "ModuSync — Serveur de Mises à Jour & Modules",
+  "description": "Serveur centralisé de distribution automatique de mises à jour logicielles et registre de modules avec résolution de dépendances et vérification SHA-256.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

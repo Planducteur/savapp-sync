@@ -9,12 +9,15 @@ import semver from 'semver';
 import {
   appendEvent,
   createClientTokenRecord,
+  createModuleLicenseRecord,
   createModuleZipBuffer,
   createReleaseZipBuffer,
   findLatestRelease,
   loadOrSeedRegistry,
   MODULES_DIR,
+  normalizeSavioCategory,
   readAuthStore,
+  recordConnectedInstance,
   RELEASES_DIR,
   resolveConfinedPath,
   resolveModuleDependencies,
@@ -23,6 +26,7 @@ import {
   saveRegistry,
   sha256Buffer,
   verifyEnvPasscode,
+  verifyModuleLicense,
   verifyScryptPassword,
   writeAuthStore,
 } from './server/store.ts';
@@ -94,18 +98,74 @@ function extractBearer(req: Request): string | undefined {
 }
 
 function getBaseUrl(req: Request): string {
+  const rawHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() || req.get('host') || '';
+  const isLoopback = /^localhost(?::|$)|^127\.0\.0\.1(?::|$)|^0\.0\.0\.0(?::|$)/i.test(rawHost);
+  if (rawHost && !isLoopback) {
+    const rawProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
+    const proto = rawProto || (rawHost.includes('.run.app') ? 'https' : req.protocol);
+    return `${proto}://${rawHost}`;
+  }
   if (process.env.APP_URL && /^https?:\/\//i.test(process.env.APP_URL)) {
     return process.env.APP_URL.replace(/\/+$/, '');
   }
   const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() || req.protocol;
-  const host = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() || req.get('host');
-  return `${proto}://${host}`;
+  return `${proto}://${rawHost || `localhost:${PORT}`}`;
+}
+
+function detectSavioInstanceFromRequest(req: Request): { id: string; name: string } | null {
+  const instanceHeader = req.headers['x-savio-instance'];
+  const rawInstanceId =
+    (typeof req.query.instanceId === 'string' ? req.query.instanceId.trim() : '') ||
+    (typeof instanceHeader === 'string' ? instanceHeader.trim() : '');
+  if (rawInstanceId && /^[a-zA-Z0-9_.:-]{2,80}$/.test(rawInstanceId)) {
+    const qName = typeof req.query.instanceName === 'string' ? req.query.instanceName.trim().slice(0, 80) : '';
+    return { id: rawInstanceId, name: qName || rawInstanceId };
+  }
+  const ua = String(req.headers['user-agent'] || '');
+  if (/SAVIO-Enterprise-Sync/i.test(ua)) {
+    const originHost = (() => {
+      const origin = String(req.headers.origin || req.headers.referer || '');
+      try {
+        return origin ? new URL(origin).hostname : '';
+      } catch {
+        return '';
+      }
+    })();
+    const fingerprint = originHost || String(req.ip || 'savio');
+    const shortHash = crypto.createHash('sha1').update(fingerprint).digest('hex').slice(0, 8);
+    return {
+      id: `savapp-${shortHash}`,
+      name: originHost ? `SAV.IO (${originHost})` : `SAV.IO Enterprise (${shortHash})`,
+    };
+  }
+  return null;
 }
 
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
+
+  // Autoriser les connexions cross-origin des instances SAV.IO sur les routes client publiques / API clé
+  app.use(
+    ['/api/health', '/api/updates', '/api/modules', '/api/savio', '/api/clients', '/api/sdk'],
+    (req: Request, res: Response, next: NextFunction): void => {
+      if (req.method === 'GET' || req.method === 'POST' || req.method === 'OPTIONS') {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-API-Key, X-License-Key, X-SAVIO-Instance, X-SAVIO-Version'
+        );
+        res.setHeader('Access-Control-Expose-Headers', 'X-Checksum-SHA256, ETag, Content-Disposition');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+      next();
+    }
+  );
 
   const db: RegistryDatabase = await loadOrSeedRegistry();
 
@@ -220,6 +280,7 @@ async function startServer() {
     const totalReleaseDownloads = db.releases.reduce((acc, r) => acc + r.downloads, 0);
     const totalModuleDownloads = db.modules.reduce((acc, m) => acc + m.totalDownloads, 0);
     const totalVersionsCount = db.modules.reduce((acc, m) => acc + m.versions.length, 0);
+    const connectedInstances = db.connectedInstances ?? [];
     res.json({
       serverUrl: getBaseUrl(req),
       stats: {
@@ -229,8 +290,10 @@ async function startServer() {
         moduleVersionsCount: totalVersionsCount,
         totalDownloads: totalReleaseDownloads + totalModuleDownloads,
         activeTokensCount: db.tokens.length,
+        connectedInstancesCount: connectedInstances.length,
       },
       appIds,
+      connectedInstances: connectedInstances.slice(0, 20),
       events: db.events.slice(0, 20),
       settings: db.settings,
     });
@@ -273,6 +336,21 @@ async function startServer() {
     const latest = findLatestRelease(db, appId, channel, platform);
     const updateAvailable = latest !== null && semver.gt(latest.version, currentVersion);
     const baseUrl = getBaseUrl(req);
+
+    const detectedInst = detectSavioInstanceFromRequest(req);
+    if (detectedInst) {
+      recordConnectedInstance(db, {
+        id: detectedInst.id,
+        instanceName: detectedInst.name,
+        appId,
+        currentVersion,
+        channel,
+        platform,
+        installedModulesCount: 0,
+        installedModules: {},
+        status: updateAvailable ? 'update_available' : 'up_to_date',
+      });
+    }
 
     appendEvent(db, {
       type: 'update_check',
@@ -589,6 +667,23 @@ async function startServer() {
       return;
     }
 
+    const isPaidModule = Boolean(
+      mod.isPaid || verObj.isPaid || (mod.priceCents ?? 0) > 0 || (verObj.priceCents ?? 0) > 0
+    );
+    if (isPaidModule && !verifyAdminSession(extractBearer(req))) {
+      const licHeader = req.headers['x-license-key'];
+      const candidateLic =
+        (typeof req.query.licenseKey === 'string' ? req.query.licenseKey.trim() : '') ||
+        (typeof licHeader === 'string' ? licHeader.trim() : '');
+      const verified = verifyModuleLicense(db, mod.name, candidateLic);
+      if (!verified) {
+        res.status(402).json({
+          error: `Licence valide requise pour télécharger le module payant ${mod.name}.`,
+        });
+        return;
+      }
+    }
+
     let filePath: string;
     try {
       filePath = resolveConfinedPath(MODULES_DIR, verObj.fileName);
@@ -653,6 +748,20 @@ async function startServer() {
     }
 
     const resolution = resolveModuleDependencies(db, requested, installed, getBaseUrl(req));
+    const detectedInst = detectSavioInstanceFromRequest(req);
+    if (detectedInst) {
+      recordConnectedInstance(db, {
+        id: detectedInst.id,
+        instanceName: detectedInst.name,
+        appId: 'savio',
+        currentVersion: '2.7.0',
+        channel: 'stable',
+        platform: 'universal',
+        installedModulesCount: Object.keys(installed).length,
+        installedModules: installed,
+        status: resolution.downloadCount > 0 ? 'modules_pending' : 'up_to_date',
+      });
+    }
     appendEvent(db, {
       type: 'module_resolve',
       target: `${Object.keys(requested).length} module(s) demandé(s)`,
@@ -663,11 +772,90 @@ async function startServer() {
     res.json(resolution);
   });
 
+  app.post('/api/modules/verify-license', requireClientAccessIfEnabled, (req, res) => {
+    const rawName = typeof req.body?.moduleName === 'string'
+      ? req.body.moduleName.trim().toLowerCase()
+      : typeof req.body?.name === 'string'
+      ? req.body.name.trim().toLowerCase()
+      : '';
+    const licHeader = req.headers['x-license-key'];
+    const rawKey =
+      (typeof req.body?.licenseKey === 'string' ? req.body.licenseKey.trim() : '') ||
+      (typeof licHeader === 'string' ? licHeader.trim() : '');
+
+    if (!rawName || !SAFE_NAME_RE.test(rawName)) {
+      res.status(400).json({ error: 'Nom de module invalide.' });
+      return;
+    }
+    if (!rawKey) {
+      res.status(400).json({ error: 'Clé de licence manquante.' });
+      return;
+    }
+    const matched = verifyModuleLicense(db, rawName, rawKey);
+    if (!matched) {
+      res.status(403).json({ valid: false, error: 'Clé de licence invalide, expirée ou révoquée.' });
+      return;
+    }
+    saveRegistry(db);
+    res.json({
+      valid: true,
+      unlocked: true,
+      moduleName: rawName,
+      label: matched.label,
+      verifiedAt: matched.lastVerifiedAt,
+    });
+  });
+
+  app.post('/api/modules/checkout', requireClientAccessIfEnabled, (req, res) => {
+    const rawName = typeof req.body?.name === 'string'
+      ? req.body.name.trim().toLowerCase()
+      : typeof req.body?.moduleName === 'string'
+      ? req.body.moduleName.trim().toLowerCase()
+      : '';
+    if (!rawName || !SAFE_NAME_RE.test(rawName)) {
+      res.status(400).json({ error: 'Nom de module invalide.' });
+      return;
+    }
+    const mod = db.modules.find((m) => m.name === rawName);
+    if (!mod) {
+      res.status(404).json({ error: 'Module introuvable.' });
+      return;
+    }
+    const priceCents = Number(mod.priceCents || 0);
+    const currency = String(mod.currency || 'EUR').toUpperCase();
+    const isPaid = Boolean(mod.isPaid || priceCents > 0);
+    if (!isPaid) {
+      res.json({
+        unlocked: true,
+        priceCents: 0,
+        currency,
+        message: 'Ce module est gratuit et ne nécessite pas de clé de licence.',
+      });
+      return;
+    }
+    if (mod.checkoutUrl && /^https:\/\//i.test(mod.checkoutUrl)) {
+      res.json({
+        checkoutUrl: mod.checkoutUrl,
+        priceCents,
+        currency,
+        message: 'Lien de paiement prêt.',
+      });
+      return;
+    }
+    res.status(402).json({
+      error: 'Module payant : générez une clé de licence depuis ModuSync (Intégration & clés) ou configurez une URL de paiement.',
+      priceCents,
+      currency,
+    });
+  });
+
   app.post('/api/modules/publish', requireAdmin, async (req, res) => {
     try {
       const name = typeof req.body?.name === 'string' ? req.body.name.trim().toLowerCase() : '';
       const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : name;
-      const category = typeof req.body?.category === 'string' ? req.body.category.trim() : 'Plugin';
+      const category = normalizeSavioCategory(
+        typeof req.body?.category === 'string' ? req.body.category.trim() : 'custom'
+      );
       const author = typeof req.body?.author === 'string' ? req.body.author.trim() : 'Équipe Dev';
       const version = typeof req.body?.version === 'string' ? req.body.version.trim() : '';
       const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
@@ -678,6 +866,22 @@ async function startServer() {
       const depsRaw = req.body?.dependencies && typeof req.body.dependencies === 'object' ? req.body.dependencies : {};
       const code = typeof req.body?.code === 'string' ? req.body.code : '';
       const archiveBase64 = typeof req.body?.archiveBase64 === 'string' ? req.body.archiveBase64.trim() : '';
+      const rawPriceEur = typeof req.body?.price === 'number' ? req.body.price : Number(req.body?.price || 0);
+      const rawPriceCents =
+        typeof req.body?.priceCents === 'number' && req.body.priceCents >= 0
+          ? Math.round(req.body.priceCents)
+          : Number.isFinite(rawPriceEur) && rawPriceEur > 0
+          ? Math.round(rawPriceEur * 100)
+          : 0;
+      const isPaid = Boolean(req.body?.isPaid || rawPriceCents > 0);
+      const currency =
+        typeof req.body?.currency === 'string' && req.body.currency.trim()
+          ? req.body.currency.trim().toUpperCase().slice(0, 6)
+          : 'EUR';
+      const checkoutUrl =
+        typeof req.body?.checkoutUrl === 'string' && /^https:\/\//i.test(req.body.checkoutUrl.trim())
+          ? req.body.checkoutUrl.trim()
+          : undefined;
 
       if (!SAFE_NAME_RE.test(name)) {
         res.status(400).json({ error: 'Nom de module invalide (minuscules, chiffres, tirets).' });
@@ -745,6 +949,11 @@ async function startServer() {
         sha256: sha256Buffer(zipBuf),
         downloads: 0,
         publishedAt: new Date().toISOString(),
+        isPaid,
+        priceCents: rawPriceCents,
+        price: rawPriceCents / 100,
+        currency,
+        ...(checkoutUrl ? { checkoutUrl } : {}),
       };
 
       let targetMod: ModuleRecord;
@@ -755,13 +964,27 @@ async function startServer() {
         existingMod.updatedAt = newVer.publishedAt;
         if (displayName) existingMod.displayName = displayName;
         if (category) existingMod.category = category;
+        if (req.body?.isPaid !== undefined || rawPriceCents > 0) {
+          existingMod.isPaid = isPaid;
+          existingMod.priceCents = rawPriceCents;
+          existingMod.price = rawPriceCents / 100;
+          existingMod.currency = currency;
+        }
+        if (checkoutUrl) existingMod.checkoutUrl = checkoutUrl;
         targetMod = existingMod;
       } else {
         targetMod = {
+          id: `mod_${name.replace(/^savio_/, '')}`,
           name,
           displayName: displayName || name,
-          category: category || 'Plugin',
+          category: category || 'custom',
           author: author || 'Équipe Dev',
+          isCore: false,
+          isPaid,
+          priceCents: rawPriceCents,
+          price: rawPriceCents / 100,
+          currency,
+          ...(checkoutUrl ? { checkoutUrl } : {}),
           latestVersion: version,
           versions: [newVer],
           totalDownloads: 0,
@@ -872,6 +1095,71 @@ async function startServer() {
       saveRegistry(db);
     }
     res.json({ settings: db.settings });
+  });
+
+  // --- Paid Module Licenses Management (Admin) ---
+  app.get('/api/licenses', requireAdmin, (_req, res) => {
+    const safeLicenses = (db.licenses ?? []).map((l) => ({
+      id: l.id,
+      moduleName: l.moduleName,
+      label: l.label,
+      prefix: l.prefix,
+      customerEmail: l.customerEmail,
+      revoked: l.revoked,
+      createdAt: l.createdAt,
+      lastVerifiedAt: l.lastVerifiedAt,
+    }));
+    res.json({ licenses: safeLicenses });
+  });
+
+  app.post('/api/licenses', requireAdmin, (req, res) => {
+    const moduleName = typeof req.body?.moduleName === 'string' ? req.body.moduleName.trim().toLowerCase() : '';
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    const customerEmail = typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim() : '';
+
+    if (moduleName !== '*' && !SAFE_NAME_RE.test(moduleName)) {
+      res.status(400).json({ error: 'Nom de module invalide (ou * pour licence globale).' });
+      return;
+    }
+    if (!label || label.length > 80) {
+      res.status(400).json({ error: 'Libellé client requis (1 à 80 caractères).' });
+      return;
+    }
+    if (!db.licenses) db.licenses = [];
+    const { rawLicenseKey, record } = createModuleLicenseRecord({
+      moduleName,
+      label,
+      customerEmail: customerEmail || undefined,
+    });
+    db.licenses.unshift(record);
+    saveRegistry(db);
+    res.status(201).json({
+      rawLicenseKey,
+      license: {
+        id: record.id,
+        moduleName: record.moduleName,
+        label: record.label,
+        prefix: record.prefix,
+        customerEmail: record.customerEmail,
+        revoked: record.revoked,
+        createdAt: record.createdAt,
+        lastVerifiedAt: record.lastVerifiedAt,
+      },
+    });
+  });
+
+  app.delete('/api/licenses/:id', requireAdmin, (req, res) => {
+    const id = req.params.id?.trim() || '';
+    const licenses = db.licenses ?? [];
+    const idx = licenses.findIndex((l) => l.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Licence introuvable.' });
+      return;
+    }
+    licenses.splice(idx, 1);
+    db.licenses = licenses;
+    saveRegistry(db);
+    res.json({ deleted: id });
   });
 
   // --- Inspect ZIP Package Contents (for Test Window) ---
@@ -1059,11 +1347,12 @@ async function startServer() {
 
         const entryPoint = Object.keys(filesContent).find((k) => k.endsWith('.js')) || `${techName}.js`;
         const fileName = `${techName}-${modVersion}.zip`;
+        const normalizedModCat = normalizeSavioCategory(rawModManifest.category);
         const zipBuf = await createModuleZipBuffer({
           id: rawModManifest.id,
           name: techName,
           displayName: rawModManifest.name || techName,
-          category: rawModManifest.category || 'plugin',
+          category: normalizedModCat,
           author: rawModManifest.author || owner,
           isCore: Boolean(rawModManifest.isCore),
           hooks: Array.isArray(rawModManifest.hooks) ? rawModManifest.hooks : [],
@@ -1099,7 +1388,7 @@ async function startServer() {
           db.modules.unshift({
             name: techName,
             displayName: rawModManifest.name || techName,
-            category: rawModManifest.category || 'plugin',
+            category: normalizedModCat,
             author: rawModManifest.author || owner,
             latestVersion: modVersion,
             versions: [newVer],
@@ -1170,22 +1459,163 @@ async function startServer() {
     }
   });
 
+  // --- SAV.IO Automatic Discovery & 1-Call Auto-Connect Handshake ---
+  app.get('/api/savio/bootstrap-info', (req, res) => {
+    const baseUrl = getBaseUrl(req);
+    const latestStable = findLatestRelease(db, 'savio', 'stable', 'universal');
+    res.json({
+      service: 'modusync-registry',
+      appId: 'savio',
+      serverUrl: baseUrl,
+      requireClientToken: db.settings.requireClientToken,
+      latestStableVersion: latestStable?.version || null,
+      modulesAvailable: db.modules.length,
+      endpoints: {
+        connect: `${baseUrl}/api/savio/connect`,
+        checkUpdate: `${baseUrl}/api/updates/check`,
+        resolveModules: `${baseUrl}/api/modules/resolve`,
+        updaterSdk: `${baseUrl}/api/sdk/savio-updater.mjs`,
+      },
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/savio/instances', (_req, res) => {
+    res.json({ instances: db.connectedInstances ?? [] });
+  });
+
+  const handleSavioAutoConnect = (req: Request, res: Response): void => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const headerInst = typeof req.headers['x-savio-instance'] === 'string' ? req.headers['x-savio-instance'].trim() : '';
+    const headerVer = typeof req.headers['x-savio-version'] === 'string' ? req.headers['x-savio-version'].trim() : '';
+
+    const appIdRaw = typeof body.appId === 'string' && body.appId.trim() ? body.appId.trim() : 'savio';
+    const appId = SAFE_NAME_RE.test(appIdRaw) ? appIdRaw : 'savio';
+
+    const currentVersionRaw =
+      (typeof body.currentVersion === 'string' && body.currentVersion.trim()) || headerVer || '2.7.0';
+    if (!semver.valid(currentVersionRaw)) {
+      res.status(400).json({ error: 'currentVersion doit être une version SemVer valide (ex: 2.7.0).' });
+      return;
+    }
+
+    const channelRaw = (typeof body.channel === 'string' ? body.channel.trim() : 'stable') as ReleaseChannel;
+    const channel: ReleaseChannel = VALID_CHANNELS.has(channelRaw) ? channelRaw : 'stable';
+
+    const platformRaw = (typeof body.platform === 'string' ? body.platform.trim() : 'universal') as TargetPlatform;
+    const platform: TargetPlatform = VALID_PLATFORMS.has(platformRaw) ? platformRaw : 'universal';
+
+    const rawId =
+      (typeof body.instanceId === 'string' && body.instanceId.trim()) ||
+      headerInst ||
+      `savio-${crypto.createHash('sha1').update(String(req.ip || 'client')).digest('hex').slice(0, 8)}`;
+    const instanceId = rawId.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 80);
+
+    const instanceName =
+      typeof body.instanceName === 'string' && body.instanceName.trim()
+        ? body.instanceName.trim().slice(0, 80)
+        : instanceId;
+
+    const installedRaw =
+      body.installedModules && typeof body.installedModules === 'object' ? body.installedModules : {};
+    const installedModules: Record<string, string> = {};
+    for (const [k, v] of Object.entries(installedRaw)) {
+      if (SAFE_NAME_RE.test(k) && typeof v === 'string' && v.trim()) {
+        installedModules[k] = v.trim();
+      }
+    }
+
+    const latest = findLatestRelease(db, appId, channel, platform);
+    const updateAvailable = latest !== null && semver.gt(latest.version, currentVersionRaw);
+    const baseUrl = getBaseUrl(req);
+
+    const requestedRaw =
+      body.requestedModules && typeof body.requestedModules === 'object' ? body.requestedModules : {};
+    const requestedModules: Record<string, string> = {
+      ...(latest?.requiredModules || {}),
+    };
+    for (const [k, v] of Object.entries(requestedRaw)) {
+      if (SAFE_NAME_RE.test(k) && typeof v === 'string' && v.trim()) {
+        requestedModules[k] = v.trim();
+      }
+    }
+
+    const modulesPlan = resolveModuleDependencies(db, requestedModules, installedModules, baseUrl);
+    const status: 'up_to_date' | 'update_available' | 'modules_pending' = updateAvailable
+      ? 'update_available'
+      : modulesPlan.downloadCount > 0
+      ? 'modules_pending'
+      : 'up_to_date';
+
+    const instanceRecord = recordConnectedInstance(db, {
+      id: instanceId,
+      instanceName,
+      appId,
+      currentVersion: currentVersionRaw,
+      channel,
+      platform,
+      installedModulesCount: Object.keys(installedModules).length,
+      installedModules,
+      status,
+    });
+
+    appendEvent(db, {
+      type: 'client_connect',
+      target: `${instanceName} (${appId} v${currentVersionRaw})`,
+      detail: updateAvailable
+        ? `Connexion auto · MAJ v${latest!.version} disponible · ${modulesPlan.downloadCount} module(s) à synchroniser`
+        : `Connexion auto · À jour (${channel}) · ${modulesPlan.downloadCount} module(s) à télécharger`,
+    });
+    saveRegistry(db);
+
+    res.json({
+      connected: true,
+      serverUrl: baseUrl,
+      instance: instanceRecord,
+      appId,
+      currentVersion: currentVersionRaw,
+      channel,
+      platform,
+      updateAvailable,
+      latestRelease: latest
+        ? {
+            ...latest,
+            downloadUrl: `${baseUrl}/api/updates/download/${encodeURIComponent(latest.id)}`,
+          }
+        : null,
+      modulesPlan: {
+        ...modulesPlan,
+        resolved: modulesPlan.resolved.map((item) => ({
+          ...item,
+          installPath: `/modules/${item.name}`,
+        })),
+      },
+      connectedAt: instanceRecord.lastSeenAt,
+    });
+  };
+
+  app.post('/api/savio/connect', requireClientAccessIfEnabled, handleSavioAutoConnect);
+  app.post('/api/clients/connect', requireClientAccessIfEnabled, handleSavioAutoConnect);
+
   app.get('/api/sdk/savio-updater.mjs', (req, res) => {
     const serverUrl = getBaseUrl(req);
-    const script = `// Client d'auto-mise à jour et d'installation automatique de modules pour SAV.IO (Planducteur/savapp)
+    const script = `// Client de connexion automatique, auto-mise à jour et synchronisation de modules pour SAV.IO (Planducteur/savapp)
 // Utilise adm-zip (déjà installé dans savapp) et respecte l'arborescence /modules/ et /var/unpack/.
 import AdmZip from 'adm-zip';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
 async function readLocalSavioState(rootDir) {
   let currentVersion = '2.7.0';
   let coreModules = [];
+  let instanceName = process.env.SAVIO_INSTANCE_NAME || os.hostname();
   try {
     const manifestPath = path.join(rootDir, 'install', 'savio-manifest.json');
     const raw = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
     if (raw.version) currentVersion = raw.version;
+    if (raw.name) instanceName = process.env.SAVIO_INSTANCE_NAME || \`\${raw.name} (\${os.hostname()})\`;
     if (Array.isArray(raw.coreModules)) coreModules = raw.coreModules;
   } catch {
     // Fallback si install/savio-manifest.json est absent
@@ -1201,8 +1631,9 @@ async function readLocalSavioState(rootDir) {
         const modManifest = JSON.parse(
           await fs.readFile(path.join(modulesDir, entry.name, 'manifest.json'), 'utf8')
         );
-        if (modManifest.technicalName && modManifest.version) {
-          installedModules[modManifest.technicalName] = modManifest.version;
+        const techName = modManifest.technicalName || entry.name;
+        if (techName && modManifest.version) {
+          installedModules[techName] = modManifest.version;
         }
       } catch {
         // Ignorer dossiers sans manifest.json valide
@@ -1212,7 +1643,7 @@ async function readLocalSavioState(rootDir) {
     // Le dossier /modules sera créé au besoin
   }
 
-  return { currentVersion, coreModules, installedModules };
+  return { currentVersion, instanceName, coreModules, installedModules };
 }
 
 function safeExtractZipToDir(zipBuffer, targetDir) {
@@ -1232,30 +1663,53 @@ function safeExtractZipToDir(zipBuffer, targetDir) {
   }
 }
 
-export async function syncSavio({
-  serverUrl = '${serverUrl}',
+export async function connectAndSyncSavio({
+  serverUrl = process.env.MODUSYNC_URL || '${serverUrl}',
   rootDir = process.cwd(),
   appId = 'savio',
-  channel = 'stable',
+  channel = process.env.SAVIO_UPDATE_CHANNEL || 'stable',
   platform = process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux' ? process.platform : 'universal',
+  instanceId = process.env.SAVIO_INSTANCE_ID || os.hostname(),
   extraModules = {},
   autoExtractModules = true,
   apiKey = process.env.SAVIO_UPDATE_API_KEY || '',
 } = {}) {
-  const headers = { 'Content-Type': 'application/json' };
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-SAVIO-Instance': instanceId,
+  };
   if (apiKey) headers['X-API-Key'] = apiKey;
 
-  const { currentVersion, coreModules, installedModules } = await readLocalSavioState(rootDir);
+  const { currentVersion, instanceName, coreModules, installedModules } = await readLocalSavioState(rootDir);
 
-  const checkUrl = \`\${serverUrl}/api/updates/check?appId=\${encodeURIComponent(appId)}&currentVersion=\${encodeURIComponent(currentVersion)}&channel=\${encodeURIComponent(channel)}&platform=\${encodeURIComponent(platform)}\`;
-  const checkRes = await fetch(checkUrl, { headers });
-  if (!checkRes.ok) throw new Error(\`Échec check mise à jour (\${checkRes.status})\`);
-  const updateInfo = await checkRes.json();
+  const requestedModules = {
+    ...Object.fromEntries(coreModules.map((m) => [m, '*'])),
+    ...extraModules,
+  };
+
+  // Connexion automatique en 1 seule requête : enregistrement + check MAJ + résolution modules
+  const connectRes = await fetch(\`\${serverUrl.replace(/\\/+$/, '')}/api/savio/connect\`, {
+    method: 'POST',
+    headers,
+    redirect: 'error',
+    body: JSON.stringify({
+      instanceId,
+      instanceName,
+      appId,
+      currentVersion,
+      channel,
+      platform,
+      installedModules,
+      requestedModules,
+    }),
+  });
+  if (!connectRes.ok) throw new Error(\`Échec connexion auto ModuSync (\${connectRes.status})\`);
+  const syncData = await connectRes.json();
 
   let downloadedUpdate = null;
-  if (updateInfo.updateAvailable && updateInfo.latestRelease) {
-    const rel = updateInfo.latestRelease;
-    const pkgRes = await fetch(rel.downloadUrl, { headers });
+  if (syncData.updateAvailable && syncData.latestRelease) {
+    const rel = syncData.latestRelease;
+    const pkgRes = await fetch(rel.downloadUrl, { headers, redirect: 'error' });
     if (!pkgRes.ok) throw new Error(\`Échec téléchargement mise à jour (\${pkgRes.status})\`);
     const buf = Buffer.from(await pkgRes.arrayBuffer());
     const hash = crypto.createHash('sha256').update(buf).digest('hex');
@@ -1267,29 +1721,15 @@ export async function syncSavio({
     downloadedUpdate = { version: rel.version, file: dest, mandatory: rel.mandatory, sha256: hash };
   }
 
-  const requestedModules = {
-    ...Object.fromEntries(coreModules.map((m) => [m, '*'])),
-    ...(updateInfo.latestRelease?.requiredModules || {}),
-    ...extraModules,
-  };
-
-  const resolveRes = await fetch(\`\${serverUrl}/api/modules/resolve\`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ modules: requestedModules, installed: installedModules }),
-  });
-  if (!resolveRes.ok) throw new Error(\`Échec résolution modules (\${resolveRes.status})\`);
-  const plan = await resolveRes.json();
-
   const unpackModulesDir = path.join(rootDir, 'var', 'unpack', 'modules');
   const modulesDir = path.join(rootDir, 'modules');
   await fs.mkdir(unpackModulesDir, { recursive: true });
   await fs.mkdir(modulesDir, { recursive: true });
 
   const downloadedModules = [];
-  for (const mod of plan.resolved) {
+  for (const mod of syncData.modulesPlan?.resolved || []) {
     if (mod.action === 'up_to_date') continue;
-    const modRes = await fetch(mod.downloadUrl, { headers });
+    const modRes = await fetch(mod.downloadUrl, { headers, redirect: 'error' });
     if (!modRes.ok) throw new Error(\`Échec téléchargement module \${mod.name} (\${modRes.status})\`);
     const buf = Buffer.from(await modRes.arrayBuffer());
     const hash = crypto.createHash('sha256').update(buf).digest('hex');
@@ -1302,12 +1742,14 @@ export async function syncSavio({
     downloadedModules.push({ name: mod.name, version: mod.version, zipFile: zipDest, extractedTo: path.join(modulesDir, mod.name), sha256: hash });
   }
 
-  return { currentVersion, updateInfo, downloadedUpdate, plan, downloadedModules };
+  return { currentVersion, syncData, downloadedUpdate, downloadedModules };
 }
 
+export const syncSavio = connectAndSyncSavio;
+
 if (import.meta.url === \`file://\${process.argv[1]}\`) {
-  syncSavio()
-    .then((result) => console.log('Synchronisation SAV.IO terminée :', JSON.stringify(result, null, 2)))
+  connectAndSyncSavio()
+    .then((result) => console.log('Connexion & synchronisation SAV.IO terminées :', JSON.stringify(result, null, 2)))
     .catch((err) => {
       console.error('Erreur SAV.IO Auto-Updater :', err);
       process.exit(1);

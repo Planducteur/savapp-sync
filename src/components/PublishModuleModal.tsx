@@ -27,6 +27,9 @@ export const PublishModuleModal: React.FC<PublishModuleModalProps> = ({
   const [entryPoint, setEntryPoint] = useState('savio_custom.js');
   const [minAppVersion, setMinAppVersion] = useState('2.7.0');
   const [description, setDescription] = useState('');
+  const [isPaid, setIsPaid] = useState(false);
+  const [priceEur, setPriceEur] = useState('29.00');
+  const [checkoutUrl, setCheckoutUrl] = useState('');
   const [dependencies, setDependencies] = useState<Record<string, string>>({});
   const [code, setCode] = useState(
     'export function install(registerHook) {\n  return registerHook("actionTicketStatusChanged");\n}\n'
@@ -64,6 +67,7 @@ export const PublishModuleModal: React.FC<PublishModuleModalProps> = ({
         archiveBase64 = await readFileAsBase64(archiveFile);
       }
 
+      const parsedPrice = isPaid ? Math.max(0, Number(priceEur.replace(',', '.')) || 0) : 0;
       await apiFetch('/api/modules/publish', {
         method: 'POST',
         token: adminToken,
@@ -75,6 +79,11 @@ export const PublishModuleModal: React.FC<PublishModuleModalProps> = ({
           entryPoint,
           minAppVersion,
           description,
+          isPaid,
+          price: parsedPrice,
+          priceCents: Math.round(parsedPrice * 100),
+          currency: 'EUR',
+          checkoutUrl: isPaid && checkoutUrl.trim() ? checkoutUrl.trim() : undefined,
           dependencies,
           code,
           archiveBase64,
@@ -84,6 +93,8 @@ export const PublishModuleModal: React.FC<PublishModuleModalProps> = ({
       setName('');
       setDisplayName('');
       setDescription('');
+      setIsPaid(false);
+      setCheckoutUrl('');
       setArchiveFile(null);
       onPublished();
       onClose();
@@ -163,7 +174,7 @@ export const PublishModuleModal: React.FC<PublishModuleModalProps> = ({
                 <option value="security">security</option>
                 <option value="compliance">compliance</option>
                 <option value="notification">notification</option>
-                <option value="plugin">plugin</option>
+                <option value="custom">custom</option>
               </select>
             </div>
             <div>
@@ -195,10 +206,48 @@ export const PublishModuleModal: React.FC<PublishModuleModalProps> = ({
                 type="text"
                 value={minAppVersion}
                 onChange={(e) => setMinAppVersion(e.target.value)}
-                placeholder="1.0.0"
+                placeholder="2.7.0"
                 className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-blue-600"
               />
             </div>
+          </div>
+
+          <div className="rounded-md border border-slate-200 bg-slate-50 p-3.5 space-y-3">
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-800">
+              <input
+                type="checkbox"
+                checked={isPaid}
+                onChange={(e) => setIsPaid(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+              />
+              Module payant protégé par clé de licence (Boutique SAV.IO)
+            </label>
+            {isPaid && (
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">Prix (EUR)</label>
+                  <input
+                    type="text"
+                    value={priceEur}
+                    onChange={(e) => setPriceEur(e.target.value)}
+                    placeholder="29.00"
+                    className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    URL de paiement Stripe / Checkout (optionnel)
+                  </label>
+                  <input
+                    type="url"
+                    value={checkoutUrl}
+                    onChange={(e) => setCheckoutUrl(e.target.value)}
+                    placeholder="https://buy.stripe.com/..."
+                    className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           <div>

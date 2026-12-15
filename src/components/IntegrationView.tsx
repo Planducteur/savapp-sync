@@ -1,22 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, Download, KeyRound, Plus, Trash2 } from 'lucide-react';
-import type { ClientApiToken, RegistrySettings } from '../types';
+import type { ClientApiToken, ModuleLicenseRecord, ModuleRecord, RegistrySettings } from '../types';
 import { apiFetch, formatDateTime } from '../utils/format';
 
 interface IntegrationViewProps {
   serverUrl: string;
   adminToken: string | null;
   settings: RegistrySettings;
+  modules: ModuleRecord[];
   onRequireAuth: () => void;
   onSettingsUpdated: () => void;
 }
 
 type SafeToken = Omit<ClientApiToken, 'tokenHash'>;
+type SafeLicense = Omit<ModuleLicenseRecord, 'licenseHash'>;
 
 export const IntegrationView: React.FC<IntegrationViewProps> = ({
   serverUrl,
   adminToken,
   settings,
+  modules,
   onRequireAuth,
   onSettingsUpdated,
 }) => {
@@ -28,14 +31,26 @@ export const IntegrationView: React.FC<IntegrationViewProps> = ({
   const [newLabel, setNewLabel] = useState('');
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
+
+  const [licenses, setLicenses] = useState<SafeLicense[]>([]);
+  const [licModuleName, setLicModuleName] = useState('*');
+  const [licLabel, setLicLabel] = useState('');
+  const [licEmail, setLicEmail] = useState('');
+  const [revealedLicense, setRevealedLicense] = useState<string | null>(null);
+  const [copiedLicense, setCopiedLicense] = useState(false);
+
   const [error, setError] = useState<string | null>(null);
 
   const loadTokens = async () => {
     if (!adminToken) return;
     setLoadingTokens(true);
     try {
-      const data = await apiFetch<{ tokens: SafeToken[] }>('/api/tokens', { token: adminToken });
-      setTokens(data.tokens);
+      const [tokensRes, licensesRes] = await Promise.all([
+        apiFetch<{ tokens: SafeToken[] }>('/api/tokens', { token: adminToken }),
+        apiFetch<{ licenses: SafeLicense[] }>('/api/licenses', { token: adminToken }),
+      ]);
+      setTokens(tokensRes.tokens);
+      setLicenses(licensesRes.licenses);
     } catch {
       // ignore if session expired
     } finally {
@@ -46,6 +61,48 @@ export const IntegrationView: React.FC<IntegrationViewProps> = ({
   useEffect(() => {
     loadTokens();
   }, [adminToken]);
+
+  const handleCreateLicense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) {
+      onRequireAuth();
+      return;
+    }
+    setError(null);
+    try {
+      const data = await apiFetch<{ rawLicenseKey: string; license: SafeLicense }>('/api/licenses', {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          moduleName: licModuleName,
+          label: licLabel,
+          customerEmail: licEmail.trim() || undefined,
+        }),
+      });
+      setRevealedLicense(data.rawLicenseKey);
+      setLicLabel('');
+      setLicEmail('');
+      setLicenses((prev) => [data.license, ...prev]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur lors de la création de la licence.');
+    }
+  };
+
+  const handleDeleteLicense = async (id: string) => {
+    if (!adminToken) {
+      onRequireAuth();
+      return;
+    }
+    try {
+      await apiFetch(`/api/licenses/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        token: adminToken,
+      });
+      setLicenses((prev) => prev.filter((l) => l.id !== id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur lors de la révocation.');
+    }
+  };
 
   const handleCreateToken = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -104,74 +161,72 @@ export const IntegrationView: React.FC<IntegrationViewProps> = ({
   };
 
   const snippets: Record<'node' | 'python' | 'curl', string> = {
-    node: `// Intégration directe dans Planducteur/savapp (utilise adm-zip déjà présent dans package.json)
+    node: `// Connexion automatique au démarrage dans Planducteur/savapp (utilise adm-zip)
 import AdmZip from 'adm-zip';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
-const SERVER_URL = '${serverUrl}';
+const SERVER_URL = process.env.MODUSYNC_URL || '${serverUrl}';
 const ROOT_DIR = process.cwd();
 
-async function syncSavappUpdatesAndModules() {
-  // 1. Lire la version actuelle depuis install/savio-manifest.json
+async function autoConnectSavioToRegistry() {
   const appManifest = JSON.parse(
     await fs.readFile(path.join(ROOT_DIR, 'install', 'savio-manifest.json'), 'utf8')
   );
 
-  // 2. Scanner les modules déjà installés dans /modules/<technicalName>/manifest.json
-  const installed = {};
+  // Scanner les modules installés dans /modules/<technicalName>/manifest.json
+  const installedModules = {};
   const modulesDir = path.join(ROOT_DIR, 'modules');
   for (const dir of await fs.readdir(modulesDir, { withFileTypes: true }).catch(() => [])) {
     if (!dir.isDirectory()) continue;
     try {
       const m = JSON.parse(await fs.readFile(path.join(modulesDir, dir.name, 'manifest.json'), 'utf8'));
-      if (m.technicalName && m.version) installed[m.technicalName] = m.version;
+      const tech = m.technicalName || dir.name;
+      if (tech && m.version) installedModules[tech] = m.version;
     } catch {}
   }
 
-  // 3. Vérifier les mises à jour SAV.IO
-  const checkRes = await fetch(
-    \`\${SERVER_URL}/api/updates/check?appId=savio&currentVersion=\${appManifest.version}&channel=stable\`
-  );
-  const updateInfo = await checkRes.json();
+  // Connexion automatique en 1 requête : enregistrement + check MAJ + résolution modules
+  const res = await fetch(\`\${SERVER_URL}/api/savio/connect\`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    redirect: 'error',
+    body: JSON.stringify({
+      instanceId: process.env.SAVIO_INSTANCE_ID || os.hostname(),
+      instanceName: \`SAV.IO (\${os.hostname()})\`,
+      appId: 'savio',
+      currentVersion: appManifest.version || '2.7.0',
+      channel: 'stable',
+      installedModules,
+      requestedModules: Object.fromEntries((appManifest.coreModules || []).map((m) => [m, '*'])),
+    }),
+  });
+  const sync = await res.json();
 
-  if (updateInfo.updateAvailable) {
-    const rel = updateInfo.latestRelease;
-    const pkgBuf = Buffer.from(await (await fetch(rel.downloadUrl)).arrayBuffer());
+  if (sync.updateAvailable && sync.latestRelease) {
+    const rel = sync.latestRelease;
+    const pkgBuf = Buffer.from(await (await fetch(rel.downloadUrl, { redirect: 'error' })).arrayBuffer());
     if (crypto.createHash('sha256').update(pkgBuf).digest('hex') !== rel.sha256) {
       throw new Error('SHA-256 invalide pour la mise à jour SAV.IO');
     }
-    const unpackDir = path.join(ROOT_DIR, 'var', 'unpack', 'project');
-    await fs.mkdir(unpackDir, { recursive: true });
-    await fs.writeFile(path.join(unpackDir, rel.fileName), pkgBuf);
+    await fs.mkdir(path.join(ROOT_DIR, 'var', 'unpack', 'project'), { recursive: true });
+    await fs.writeFile(path.join(ROOT_DIR, 'var', 'unpack', 'project', rel.fileName), pkgBuf);
   }
 
-  // 4. Télécharger et décompresser automatiquement les modules manquants dans /modules/
-  const required = {
-    ...Object.fromEntries((appManifest.coreModules || []).map((m) => [m, '*'])),
-    ...(updateInfo.latestRelease?.requiredModules ?? {}),
-  };
-  const plan = await (
-    await fetch(\`\${SERVER_URL}/api/modules/resolve\`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ modules: required, installed }),
-    })
-  ).json();
-
-  for (const mod of plan.resolved.filter((m) => m.action !== 'up_to_date')) {
-    const buf = Buffer.from(await (await fetch(mod.downloadUrl)).arrayBuffer());
+  await fs.mkdir(modulesDir, { recursive: true });
+  for (const mod of sync.modulesPlan.resolved.filter((m) => m.action !== 'up_to_date')) {
+    const buf = Buffer.from(await (await fetch(mod.downloadUrl, { redirect: 'error' })).arrayBuffer());
     if (crypto.createHash('sha256').update(buf).digest('hex') !== mod.sha256) {
       throw new Error(\`SHA-256 invalide pour \${mod.name}\`);
     }
-    const zip = new AdmZip(buf);
-    zip.extractAllTo(modulesDir, true); // Crée /modules/<technicalName>/manifest.json + .js
-    console.log(\`Module SAV.IO installé : \${mod.name}@\${mod.version}\`);
+    new AdmZip(buf).extractAllTo(modulesDir, true);
+    console.log(\`Module SAV.IO synchronisé : \${mod.name}@\${mod.version}\`);
   }
 }
 
-syncSavappUpdatesAndModules().catch(console.error);`,
+autoConnectSavioToRegistry().catch(console.error);`,
     python: `import hashlib
 import os
 import urllib.request
@@ -202,13 +257,13 @@ for item in plan["resolved"]:
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         zf.extractall("modules")
     print(f"Module SAV.IO installé: {item['name']}@{item['version']}")`,
-    curl: `# 1. Vérifier la dernière mise à jour SAV.IO (depuis v2.7.0)
-curl -s "${serverUrl}/api/updates/check?appId=savio&currentVersion=2.7.0&channel=stable"
+    curl: `# 1. Découverte automatique de l'instance ModuSync
+curl -s "${serverUrl}/api/savio/bootstrap-info"
 
-# 2. Résoudre les modules manquants pour SAV.IO
-curl -s -X POST "${serverUrl}/api/modules/resolve" \\
+# 2. Connexion automatique SAV.IO (enregistrement + MAJ + modules manquants)
+curl -s -X POST "${serverUrl}/api/savio/connect" \\
   -H "Content-Type: application/json" \\
-  -d '{"modules":{"savio_tiime":"^2.5.0","savio_sms":"^1.5.3"},"installed":{"savio_escpos":"1.8.0","savio_sms":"1.5.0"}}'
+  -d '{"instanceId":"savio-atelier-1","instanceName":"SAV.IO Atelier Principal","appId":"savio","currentVersion":"2.7.0","channel":"stable","installedModules":{"savio_escpos":"1.8.0"}}'
 
 # 3. Télécharger le client prêt à l'emploi pour Planducteur/savapp
 curl -L -o savio-updater.mjs "${serverUrl}/api/sdk/savio-updater.mjs"`,
@@ -412,6 +467,133 @@ curl -L -o savio-updater.mjs "${serverUrl}/api/sdk/savio-updater.mjs"`,
                           <button
                             type="button"
                             onClick={() => handleDeleteToken(t.id)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-red-600 hover:bg-red-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Révoquer
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Paid Module Licenses (SAV.IO Store Integration) */}
+      <div className="rounded-lg border border-slate-200 bg-white p-6">
+        <div className="border-b border-slate-200 pb-4">
+          <h2 className="text-base font-semibold text-slate-900">
+            Clés de licence pour modules payants (SAVIO-LIC)
+          </h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Générez des licences vérifiées automatiquement par la boutique intégrée de <span className="font-mono">savapp</span> via <span className="font-mono">POST /api/modules/verify-license</span>.
+          </p>
+        </div>
+
+        {!adminToken ? (
+          <div className="mt-4 text-xs text-slate-500">
+            Déverrouillez l’administration ci-dessus pour créer ou révoquer des licences de modules.
+          </div>
+        ) : (
+          <div className="mt-5 space-y-5">
+            <form onSubmit={handleCreateLicense} className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+              <select
+                value={licModuleName}
+                onChange={(e) => setLicModuleName(e.target.value)}
+                className="rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
+              >
+                <option value="*">Tous les modules (*)</option>
+                {modules.map((m) => (
+                  <option key={m.name} value={m.name}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={licLabel}
+                onChange={(e) => setLicLabel(e.target.value)}
+                required
+                placeholder="Client / Boutique (ex: Atelier Lyon)"
+                className="rounded-md border border-slate-300 px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-600"
+              />
+              <input
+                type="email"
+                value={licEmail}
+                onChange={(e) => setLicEmail(e.target.value)}
+                placeholder="Email client (optionnel)"
+                className="rounded-md border border-slate-300 px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-600"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center justify-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Générer licence
+              </button>
+            </form>
+
+            {revealedLicense && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-emerald-900">
+                    Clé de licence créée (à coller dans savapp — affichée une seule fois)
+                  </div>
+                  <div className="mt-1 truncate font-mono text-xs text-emerald-800">{revealedLicense}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(revealedLicense);
+                      setCopiedLicense(true);
+                      setTimeout(() => setCopiedLicense(false), 1800);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded border border-emerald-300 bg-white px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 whitespace-nowrap shrink-0"
+                >
+                  {copiedLicense ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedLicense ? 'Copié' : 'Copier'}
+                </button>
+              </div>
+            )}
+
+            {licenses.length === 0 ? (
+              <p className="text-xs text-slate-500">Aucune licence module générée pour le moment.</p>
+            ) : (
+              <div className="overflow-x-auto rounded-md border border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50 font-medium text-slate-500">
+                    <tr>
+                      <th className="px-4 py-2.5">Client</th>
+                      <th className="px-4 py-2.5">Module</th>
+                      <th className="px-4 py-2.5">Préfixe</th>
+                      <th className="px-4 py-2.5">Dernière vérification</th>
+                      <th className="px-4 py-2.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {licenses.map((l) => (
+                      <tr key={l.id}>
+                        <td className="px-4 py-2.5 font-medium text-slate-900">
+                          {l.label}
+                          {l.customerEmail && <span className="ml-2 text-slate-500">({l.customerEmail})</span>}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-slate-700">{l.moduleName}</td>
+                        <td className="px-4 py-2.5 font-mono text-slate-600">{l.prefix}</td>
+                        <td className="px-4 py-2.5 font-mono text-slate-500 tabular-nums">
+                          {l.lastVerifiedAt ? formatDateTime(l.lastVerifiedAt) : 'Jamais'}
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteLicense(l.id)}
                             className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-red-600 hover:bg-red-50"
                           >
                             <Trash2 className="h-3 w-3" />

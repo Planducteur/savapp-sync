@@ -186,6 +186,12 @@ export const ModulesView: React.FC<ModulesViewProps> = ({
                       <span aria-hidden="true">·</span>
                       <span>{mod.category}</span>
                       <span aria-hidden="true">·</span>
+                      <span className={mod.isPaid || (mod.priceCents ?? 0) > 0 ? 'font-medium text-amber-700 tabular-nums' : 'text-emerald-700'}>
+                        {mod.isPaid || (mod.priceCents ?? 0) > 0
+                          ? `${((mod.priceCents ?? 0) / 100).toFixed(2)} ${mod.currency || 'EUR'}`
+                          : 'Gratuit'}
+                      </span>
+                      <span aria-hidden="true">·</span>
                       <span className="tabular-nums">{mod.totalDownloads} téléch.</span>
                     </div>
                     {mod.versions[0]?.description && (
@@ -211,6 +217,12 @@ export const ModulesView: React.FC<ModulesViewProps> = ({
                     <span>{activeModule.category}</span>
                     <span aria-hidden="true">·</span>
                     <span>{activeModule.author}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className={activeModule.isPaid || (activeModule.priceCents ?? 0) > 0 ? 'font-medium text-amber-700 tabular-nums' : 'text-emerald-700'}>
+                      {activeModule.isPaid || (activeModule.priceCents ?? 0) > 0
+                        ? `Licence ${((activeModule.priceCents ?? 0) / 100).toFixed(2)} ${activeModule.currency || 'EUR'}`
+                        : 'Gratuit'}
+                    </span>
                     <span aria-hidden="true">·</span>
                     <span className="tabular-nums">{activeModule.versions.length} version(s)</span>
                   </div>

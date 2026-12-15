@@ -27,6 +27,7 @@ import type {
   ActivityEvent,
   AppRelease,
   AuthStatusResponse,
+  ConnectedInstance,
   ModuleRecord,
   RegistrySettings,
 } from './types';
@@ -43,8 +44,10 @@ interface OverviewResponse {
     moduleVersionsCount: number;
     totalDownloads: number;
     activeTokensCount: number;
+    connectedInstancesCount?: number;
   };
   appIds: string[];
+  connectedInstances?: ConnectedInstance[];
   events: ActivityEvent[];
   settings: RegistrySettings;
 }
@@ -301,6 +304,7 @@ export default function App() {
             <OverviewView
               serverUrl={serverUrl}
               stats={overview?.stats ?? null}
+              connectedInstances={overview?.connectedInstances ?? []}
               events={overview?.events ?? []}
               settings={settings}
               loading={loading}
@@ -379,6 +383,7 @@ export default function App() {
               serverUrl={serverUrl}
               adminToken={adminToken}
               settings={settings}
+              modules={modules}
               onRequireAuth={() => setAuthModalOpen(true)}
               onSettingsUpdated={() => fetchAllData()}
             />
@@ -433,6 +438,7 @@ export default function App() {
         target={testTarget}
         releases={releases}
         modules={modules}
+        onTested={() => fetchAllData()}
         onClose={() => setTestWindowOpen(false)}
       />
     </div>

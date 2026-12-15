@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Copy, Play, RefreshCw } from 'lucide-react';
-import type { ActivityEvent, RegistrySettings } from '../types';
+import type { ActivityEvent, ConnectedInstance, RegistrySettings } from '../types';
 import { formatDateTime } from '../utils/format';
 
 interface OverviewStats {
@@ -10,11 +10,13 @@ interface OverviewStats {
   moduleVersionsCount: number;
   totalDownloads: number;
   activeTokensCount: number;
+  connectedInstancesCount?: number;
 }
 
 interface OverviewViewProps {
   serverUrl: string;
   stats: OverviewStats | null;
+  connectedInstances: ConnectedInstance[];
   events: ActivityEvent[];
   settings: RegistrySettings;
   loading: boolean;
@@ -29,11 +31,25 @@ const EVENT_LABELS: Record<ActivityEvent['type'], string> = {
   module_resolve: 'Résolution dépendances',
   publish_release: 'Publication version',
   publish_module: 'Publication module',
+  client_connect: 'Connexion auto SAV.IO',
+};
+
+const INSTANCE_STATUS_LABELS: Record<ConnectedInstance['status'], string> = {
+  up_to_date: 'À jour',
+  update_available: 'Mise à jour disponible',
+  modules_pending: 'Modules à synchroniser',
+};
+
+const INSTANCE_STATUS_COLORS: Record<ConnectedInstance['status'], string> = {
+  up_to_date: 'text-emerald-700',
+  update_available: 'text-amber-700',
+  modules_pending: 'text-blue-700',
 };
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
   serverUrl,
   stats,
+  connectedInstances,
   events,
   settings,
   loading,
@@ -148,6 +164,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           <div className="mt-5 divide-y divide-slate-200 border-t border-slate-200">
             <div className="flex flex-col justify-between gap-1 py-3 sm:flex-row sm:items-center">
               <div className="font-mono text-xs font-medium text-slate-900">
+                POST /api/savio/connect
+              </div>
+              <div className="text-xs text-slate-500">Connexion automatique au démarrage (MAJ + modules en 1 appel)</div>
+            </div>
+            <div className="flex flex-col justify-between gap-1 py-3 sm:flex-row sm:items-center">
+              <div className="font-mono text-xs font-medium text-slate-900">
                 GET /api/updates/check?appId=savio&amp;currentVersion=2.7.0&amp;channel=stable
               </div>
               <div className="text-xs text-slate-500">Vérification et manifeste SHA-256</div>
@@ -212,6 +234,74 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </button>
           </div>
         </div>
+      </div>
+
+      {/* Connected SAV.IO Instances */}
+      <div className="rounded-lg border border-slate-200 bg-white">
+        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Instances SAV.IO connectées ({connectedInstances.length})
+            </h2>
+            <p className="text-xs text-slate-500">
+              Applications savapp ayant effectué une connexion automatique sur <span className="font-mono">/api/savio/connect</span> ou <span className="font-mono">/api/updates/check</span>.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Actualiser
+          </button>
+        </div>
+
+        {connectedInstances.length === 0 ? (
+          <div className="px-6 py-8 text-center text-xs text-slate-500">
+            Aucune instance savapp connectée pour le moment. Dès que votre application appelle <span className="font-mono">POST /api/savio/connect</span> (ou via la Fenêtre de test), elle apparaît ici automatiquement.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
+                <tr>
+                  <th className="px-6 py-3">Instance</th>
+                  <th className="px-6 py-3">Version</th>
+                  <th className="px-6 py-3">Canal</th>
+                  <th className="px-6 py-3">Modules détectés</th>
+                  <th className="px-6 py-3">État</th>
+                  <th className="px-6 py-3 text-right">Dernière connexion</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {connectedInstances.map((inst) => (
+                  <tr key={inst.id} className="hover:bg-slate-50/70">
+                    <td className="px-6 py-3">
+                      <div className="text-xs font-semibold text-slate-900">{inst.instanceName}</div>
+                      <div className="font-mono text-[11px] text-slate-500">{inst.id}</div>
+                    </td>
+                    <td className="px-6 py-3 font-mono text-xs text-slate-800 tabular-nums whitespace-nowrap">
+                      {inst.appId} v{inst.currentVersion}
+                    </td>
+                    <td className="px-6 py-3 font-mono text-xs text-slate-600 whitespace-nowrap">
+                      {inst.channel}
+                    </td>
+                    <td className="px-6 py-3 text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                      {inst.installedModulesCount} module(s)
+                    </td>
+                    <td className={`px-6 py-3 text-xs font-medium whitespace-nowrap ${INSTANCE_STATUS_COLORS[inst.status]}`}>
+                      {INSTANCE_STATUS_LABELS[inst.status]}
+                    </td>
+                    <td className="px-6 py-3 text-right font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                      {formatDateTime(inst.lastSeenAt)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Recent Server Activity Table */}

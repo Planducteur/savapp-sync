@@ -29,17 +29,42 @@ export interface ModuleVersion {
   sha256: string;
   downloads: number;
   publishedAt: string;
+  isPaid?: boolean;
+  priceCents?: number;
+  price?: number;
+  currency?: string;
+  checkoutUrl?: string;
 }
 
 export interface ModuleRecord {
+  id?: string;
   name: string;
   displayName: string;
   category: string;
   author: string;
+  isCore?: boolean;
+  hooks?: string[];
+  isPaid?: boolean;
+  priceCents?: number;
+  price?: number;
+  currency?: string;
+  checkoutUrl?: string;
   latestVersion: string;
   versions: ModuleVersion[];
   totalDownloads: number;
   updatedAt: string;
+}
+
+export interface ModuleLicenseRecord {
+  id: string;
+  moduleName: string;
+  label: string;
+  prefix: string;
+  licenseHash: string;
+  customerEmail?: string;
+  revoked: boolean;
+  createdAt: string;
+  lastVerifiedAt: string | null;
 }
 
 export interface ClientApiToken {
@@ -53,10 +78,31 @@ export interface ClientApiToken {
 
 export interface ActivityEvent {
   id: string;
-  type: 'update_check' | 'release_download' | 'module_download' | 'module_resolve' | 'publish_release' | 'publish_module';
+  type:
+    | 'update_check'
+    | 'release_download'
+    | 'module_download'
+    | 'module_resolve'
+    | 'publish_release'
+    | 'publish_module'
+    | 'client_connect';
   target: string;
   detail: string;
   timestamp: string;
+}
+
+export interface ConnectedInstance {
+  id: string;
+  instanceName: string;
+  appId: string;
+  currentVersion: string;
+  channel: ReleaseChannel;
+  platform: TargetPlatform;
+  installedModulesCount: number;
+  installedModules: Record<string, string>;
+  status: 'up_to_date' | 'update_available' | 'modules_pending';
+  firstSeenAt: string;
+  lastSeenAt: string;
 }
 
 export interface RegistrySettings {
@@ -67,7 +113,9 @@ export interface RegistryDatabase {
   releases: AppRelease[];
   modules: ModuleRecord[];
   tokens: ClientApiToken[];
+  licenses?: ModuleLicenseRecord[];
   events: ActivityEvent[];
+  connectedInstances?: ConnectedInstance[];
   settings: RegistrySettings;
 }
 

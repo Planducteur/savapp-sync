@@ -7,6 +7,8 @@ import type {
   ActivityEvent,
   AppRelease,
   ClientApiToken,
+  ConnectedInstance,
+  ModuleLicenseRecord,
   ModuleRecord,
   ModuleResolveResponse,
   ModuleVersion,
@@ -15,6 +17,26 @@ import type {
   ResolvedModuleItem,
   TargetPlatform,
 } from '../src/types.ts';
+
+const SAVIO_ALLOWED_CATEGORIES = new Set([
+  'accounting',
+  'hardware',
+  'notification',
+  'security',
+  'compliance',
+  'custom',
+]);
+
+export function normalizeSavioCategory(raw?: string): string {
+  const val = String(raw || '').trim().toLowerCase();
+  if (SAVIO_ALLOWED_CATEGORIES.has(val)) return val;
+  if (val === 'plugin' || val === 'autre' || !val) return 'custom';
+  if (val.includes('compta')) return 'accounting';
+  if (val.includes('secu') || val.includes('auth')) return 'security';
+  if (val.includes('notif') || val.includes('sms')) return 'notification';
+  if (val.includes('hard') || val.includes('impr')) return 'hardware';
+  return 'custom';
+}
 
 export const DATA_ROOT = path.resolve(process.cwd(), 'server-data');
 export const RELEASES_DIR = path.resolve(DATA_ROOT, 'releases');
@@ -111,6 +133,7 @@ export async function createModuleZipBuffer(params: {
   const zip = new JSZip();
   const techName = params.name;
   const hooksList = params.hooks && params.hooks.length > 0 ? params.hooks : ['actionTicketStatusChanged'];
+  const normalizedCategory = normalizeSavioCategory(params.category);
   const manifest = {
     id: params.id || `mod_${techName.replace(/^savio_/, '')}`,
     technicalName: techName,
@@ -118,7 +141,7 @@ export async function createModuleZipBuffer(params: {
     version: params.version,
     description: params.description,
     author: params.author || 'SAV.IO Core Team',
-    category: params.category || 'plugin',
+    category: normalizedCategory,
     enabled: true,
     isCore: Boolean(params.isCore),
     hooks: hooksList,
@@ -227,7 +250,9 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
         releases: parsed.releases ?? [],
         modules: parsed.modules ?? [],
         tokens: parsed.tokens ?? [],
+        licenses: parsed.licenses ?? [],
         events: parsed.events ?? [],
+        connectedInstances: parsed.connectedInstances ?? [],
         settings: parsed.settings ?? { requireClientToken: false },
       };
     } catch {
@@ -271,7 +296,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
           description: 'Spooler et pilote d’impression thermique pour reçus 80mm et 58mm avec QR code de suivi et code-barres Code128.',
           dependencies: {},
           minAppVersion: '2.6.0',
-          downloads: 642,
+          downloads: 0,
           publishedAt: hoursAgo(120),
         },
       ],
@@ -291,7 +316,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
           description: 'Authentification forte biométrique par empreinte / FaceID / clé physique de sécurité conforme NF525.',
           dependencies: {},
           minAppVersion: '2.6.0',
-          downloads: 589,
+          downloads: 0,
           publishedAt: hoursAgo(96),
         },
       ],
@@ -311,7 +336,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
           description: 'Module comptable autonome : TVA par taux & CA3, journal des ventes, charges PCG, FEC DGFiP 18 colonnes et dossier ZIP expert-comptable.',
           dependencies: {},
           minAppVersion: '2.7.0',
-          downloads: 418,
+          downloads: 0,
           publishedAt: hoursAgo(48),
         },
       ],
@@ -331,7 +356,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
           description: 'Synchronisation différée ou automatique des factures normalisées (FAC-...) vers l’API Tiime.',
           dependencies: { savio_comptabilite: '^1.0.0' },
           minAppVersion: '2.6.0',
-          downloads: 512,
+          downloads: 0,
           publishedAt: hoursAgo(36),
         },
       ],
@@ -351,7 +376,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
           description: 'Synchronisation post-facturation des factures Factur-X / impots.gouv.fr vers Indy.',
           dependencies: { savio_comptabilite: '^1.0.0' },
           minAppVersion: '2.6.0',
-          downloads: 344,
+          downloads: 0,
           publishedAt: hoursAgo(64),
         },
       ],
@@ -371,7 +396,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
           description: 'Envoi des factures normalisées Factur-X EN 16931 vers Pennylane et PDP agréée.',
           dependencies: { savio_comptabilite: '^1.0.0' },
           minAppVersion: '2.6.0',
-          downloads: 391,
+          downloads: 0,
           publishedAt: hoursAgo(72),
         },
       ],
@@ -391,7 +416,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
           description: 'Connecteur universel Factur-X / Webhook JSON pour Qonto, Axonaut, Evoliz, Chorus Pro.',
           dependencies: {},
           minAppVersion: '2.7.0',
-          downloads: 215,
+          downloads: 0,
           publishedAt: hoursAgo(50),
         },
       ],
@@ -411,7 +436,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
           description: 'Déduction du bonus réparation éco-responsable financé par les éco-organismes (Ecosystem / Ecologic).',
           dependencies: {},
           minAppVersion: '2.6.0',
-          downloads: 476,
+          downloads: 0,
           publishedAt: hoursAgo(40),
         },
       ],
@@ -431,7 +456,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
           description: 'Notification SMS lors des changements d’état du dossier SAV.',
           dependencies: {},
           minAppVersion: '2.6.0',
-          downloads: 298,
+          downloads: 0,
           publishedAt: hoursAgo(140),
         },
         {
@@ -439,7 +464,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
           description: 'Envoi automatique d’un SMS de notification (Diagnostic prêt, En attente accord, Matériel prêt).',
           dependencies: {},
           minAppVersion: '2.6.0',
-          downloads: 521,
+          downloads: 0,
           publishedAt: hoursAgo(18),
         },
       ],
@@ -485,10 +510,16 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
     builtVersions.sort((a, b) => semver.rcompare(a.version, b.version));
     const totalDownloads = builtVersions.reduce((acc, item) => acc + item.downloads, 0);
     modules.push({
+      id: spec.id,
       name: spec.name,
       displayName: spec.displayName,
       category: spec.category,
       author: spec.author,
+      isCore: spec.isCore,
+      hooks: spec.hooks,
+      isPaid: false,
+      priceCents: 0,
+      currency: 'EUR',
       latestVersion: builtVersions[0].version,
       versions: builtVersions,
       totalDownloads,
@@ -520,7 +551,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
         savio_escpos: '^1.8.0',
         savio_webauthn: '^3.0.0',
       },
-      downloads: 420,
+      downloads: 0,
       publishedAt: hoursAgo(180),
     },
     {
@@ -539,7 +570,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
         savio_qualirepar: '^1.2.0',
         savio_sms: '^1.5.3',
       },
-      downloads: 785,
+      downloads: 0,
       publishedAt: hoursAgo(36),
     },
     {
@@ -558,7 +589,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
         savio_qualirepar: '^1.2.0',
         savio_sms: '^1.5.3',
       },
-      downloads: 312,
+      downloads: 0,
       publishedAt: hoursAgo(6),
     },
     {
@@ -576,7 +607,7 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
         savio_accounting_other: '^1.0.0',
         savio_sms: '^1.5.3',
       },
-      downloads: 67,
+      downloads: 0,
       publishedAt: hoursAgo(2),
     },
   ];
@@ -616,29 +647,9 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
     releases,
     modules,
     tokens: [],
-    events: [
-      {
-        id: crypto.randomUUID(),
-        type: 'publish_release',
-        target: 'savio v2.7.1',
-        detail: 'Canal stable · Mise à jour obligatoire publiée (6 modules SAV.IO requis)',
-        timestamp: hoursAgo(6),
-      },
-      {
-        id: crypto.randomUUID(),
-        type: 'publish_module',
-        target: 'savio_sms@1.5.3',
-        detail: 'Archive compatible /modules/savio_sms/ indexée avec empreinte SHA-256',
-        timestamp: hoursAgo(18),
-      },
-      {
-        id: crypto.randomUUID(),
-        type: 'publish_module',
-        target: 'savio_tiime@2.5.0',
-        detail: 'Dépendance savio_comptabilite@^1.0.0 résolue',
-        timestamp: hoursAgo(36),
-      },
-    ],
+    licenses: [],
+    events: [],
+    connectedInstances: [],
     settings: {
       requireClientToken: false,
     },
@@ -646,6 +657,38 @@ export async function loadOrSeedRegistry(): Promise<RegistryDatabase> {
 
   saveRegistry(db);
   return db;
+}
+
+export function recordConnectedInstance(
+  db: RegistryDatabase,
+  info: Omit<ConnectedInstance, 'firstSeenAt' | 'lastSeenAt'>
+): ConnectedInstance {
+  if (!db.connectedInstances) {
+    db.connectedInstances = [];
+  }
+  const now = new Date().toISOString();
+  const idx = db.connectedInstances.findIndex((c) => c.id === info.id);
+  if (idx >= 0) {
+    const existing = db.connectedInstances[idx];
+    const updated: ConnectedInstance = {
+      ...info,
+      firstSeenAt: existing.firstSeenAt,
+      lastSeenAt: now,
+    };
+    db.connectedInstances.splice(idx, 1);
+    db.connectedInstances.unshift(updated);
+    return updated;
+  }
+  const created: ConnectedInstance = {
+    ...info,
+    firstSeenAt: now,
+    lastSeenAt: now,
+  };
+  db.connectedInstances.unshift(created);
+  if (db.connectedInstances.length > 50) {
+    db.connectedInstances = db.connectedInstances.slice(0, 50);
+  }
+  return created;
 }
 
 export function resolveModuleDependencies(
@@ -804,4 +847,47 @@ export function createClientTokenRecord(label: string): { rawToken: string; reco
     lastUsedAt: null,
   };
   return { rawToken, record };
+}
+
+export function createModuleLicenseRecord(params: {
+  moduleName: string;
+  label: string;
+  customerEmail?: string;
+}): { rawLicenseKey: string; record: ModuleLicenseRecord } {
+  const rawLicenseKey = `SAVIO-LIC-${crypto.randomBytes(12).toString('hex').toUpperCase()}`;
+  const licenseHash = crypto.createHash('sha256').update(rawLicenseKey).digest('hex');
+  const record: ModuleLicenseRecord = {
+    id: crypto.randomUUID(),
+    moduleName: params.moduleName,
+    label: params.label,
+    prefix: rawLicenseKey.slice(0, 16) + '…',
+    licenseHash,
+    ...(params.customerEmail ? { customerEmail: params.customerEmail } : {}),
+    revoked: false,
+    createdAt: new Date().toISOString(),
+    lastVerifiedAt: null,
+  };
+  return { rawLicenseKey, record };
+}
+
+export function verifyModuleLicense(
+  db: RegistryDatabase,
+  moduleName: string,
+  candidateKey: string
+): ModuleLicenseRecord | null {
+  const trimmed = candidateKey.trim();
+  if (!trimmed) return null;
+  const candidateHash = crypto.createHash('sha256').update(trimmed).digest('hex');
+  const candBuf = Buffer.from(candidateHash);
+  const licenses = db.licenses ?? [];
+  for (const lic of licenses) {
+    if (lic.revoked) continue;
+    if (lic.moduleName !== '*' && lic.moduleName !== moduleName) continue;
+    const storedBuf = Buffer.from(lic.licenseHash);
+    if (candBuf.length === storedBuf.length && crypto.timingSafeEqual(candBuf, storedBuf)) {
+      lic.lastVerifiedAt = new Date().toISOString();
+      return lic;
+    }
+  }
+  return null;
 }

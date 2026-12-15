@@ -13,6 +13,7 @@ interface TestWindowModalProps {
   target: TestTarget;
   releases: AppRelease[];
   modules: ModuleRecord[];
+  onTested?: () => void;
   onClose: () => void;
 }
 
@@ -28,12 +29,14 @@ export const TestWindowModal: React.FC<TestWindowModalProps> = ({
   target,
   releases,
   modules,
+  onTested,
   onClose,
 }) => {
   const [tab, setTab] = useState<'api' | 'zip'>('api');
 
   // API Tester state
-  const [testMode, setTestMode] = useState<'check' | 'manifest' | 'resolve' | 'download'>('check');
+  const [testMode, setTestMode] = useState<'connect' | 'check' | 'manifest' | 'resolve' | 'download'>('connect');
+  const [instanceId, setInstanceId] = useState('savio-atelier-prod');
   const [appId, setAppId] = useState('savio');
   const [currentVersion, setCurrentVersion] = useState('2.7.0');
   const [channel, setChannel] = useState<ReleaseChannel>('stable');
@@ -128,11 +131,28 @@ export const TestWindowModal: React.FC<TestWindowModalProps> = ({
     const t0 = performance.now();
     try {
       let res: Response;
-      if (testMode === 'check') {
+      if (testMode === 'connect') {
+        res = await fetch('/api/savio/connect', {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            instanceId: instanceId.trim() || 'savio-atelier-prod',
+            instanceName: instanceId.trim() || 'SAV.IO Atelier',
+            appId,
+            currentVersion,
+            channel,
+            platform: 'universal',
+            installedModules: {
+              savio_escpos: '1.8.0',
+              savio_sms: '1.5.0',
+            },
+          }),
+        });
+      } else if (testMode === 'check') {
         res = await fetch(
           `/api/updates/check?appId=${encodeURIComponent(appId)}&currentVersion=${encodeURIComponent(
             currentVersion
-          )}&channel=${encodeURIComponent(channel)}`,
+          )}&channel=${encodeURIComponent(channel)}&instanceId=${encodeURIComponent(instanceId.trim() || 'savio-test')}`,
           { headers }
         );
       } else if (testMode === 'manifest') {
@@ -219,6 +239,9 @@ export const TestWindowModal: React.FC<TestWindowModalProps> = ({
         body: formatted,
         ok: res.ok,
       });
+      if (res.ok && onTested) {
+        onTested();
+      }
     } catch (err) {
       setApiResult({
         status: 0,
@@ -291,6 +314,7 @@ export const TestWindowModal: React.FC<TestWindowModalProps> = ({
                   onChange={(e) => setTestMode(e.target.value as typeof testMode)}
                   className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-600"
                 >
+                  <option value="connect">POST /api/savio/connect (Connexion auto)</option>
                   <option value="check">GET /api/updates/check</option>
                   <option value="manifest">GET /api/updates/manifest/:app/:channel</option>
                   <option value="resolve">POST /api/modules/resolve</option>
@@ -298,8 +322,19 @@ export const TestWindowModal: React.FC<TestWindowModalProps> = ({
                 </select>
               </div>
 
-              {(testMode === 'check' || testMode === 'manifest') && (
+              {(testMode === 'connect' || testMode === 'check' || testMode === 'manifest') && (
                 <>
+                  {(testMode === 'connect' || testMode === 'check') && (
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">ID d’instance SAV.IO</label>
+                      <input
+                        type="text"
+                        value={instanceId}
+                        onChange={(e) => setInstanceId(e.target.value)}
+                        className="w-full rounded-md border border-slate-300 px-3 py-1.5 font-mono text-xs"
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700">Application (appId)</label>
                     <input
@@ -309,7 +344,7 @@ export const TestWindowModal: React.FC<TestWindowModalProps> = ({
                       className="w-full rounded-md border border-slate-300 px-3 py-1.5 font-mono text-xs"
                     />
                   </div>
-                  {testMode === 'check' && (
+                  {(testMode === 'connect' || testMode === 'check') && (
                     <div>
                       <label className="mb-1 block text-xs font-medium text-slate-700">Version client actuelle</label>
                       <input

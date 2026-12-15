@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import JSZip from 'jszip';
 import semver from 'semver';
@@ -38,7 +39,10 @@ export function normalizeSavioCategory(raw?: string): string {
   return 'custom';
 }
 
-export const DATA_ROOT = path.resolve(process.cwd(), 'server-data');
+export const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+export const DATA_ROOT = IS_SERVERLESS
+  ? path.resolve(os.tmpdir(), 'modusync-data')
+  : path.resolve(process.cwd(), 'server-data');
 export const RELEASES_DIR = path.resolve(DATA_ROOT, 'releases');
 export const MODULES_DIR = path.resolve(DATA_ROOT, 'modules');
 export const REGISTRY_FILE = path.resolve(DATA_ROOT, 'registry.json');
